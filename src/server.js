@@ -15,6 +15,7 @@ const {
   authorizeCronRequest,
   handleSaasAuthRoute
 } = require("./api/saasAuthRoutes");
+const { canonicalLeadKey, listUserLeadKeys } = require("./services/saasAccessService");
 const resumeStorage = require("./services/resumeStorage");
 const exportService = require("./services/exportService");
 const { runDiscovery } = require("./workflows/discoverWorkflow");
@@ -95,6 +96,39 @@ function sendError(res, statusCode, message, details = null) {
   });
 }
 
+async function getAccountLeadCandidates(pool, user, access) {
+  const remaining = access.freeLeadsRemaining;
+  if (remaining === 0) return [];
+
+  const savedKeys = new Set(await listUserLeadKeys(pool, user.id));
+  const seenKeys = new Set();
+  const limit = remaining === null ? 100 : Math.min(remaining, 5);
+
+  return db.getFinalQualifiedLeads(null).filter((lead) => {
+    let key;
+    try {
+      key = canonicalLeadKey(lead);
+    } catch {
+      return false;
+    }
+    if (savedKeys.has(key) || seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    return true;
+  }).slice(0, limit).map((lead) => ({
+    id: lead.id,
+    name: lead.name,
+    domain: lead.domain,
+    city: lead.city,
+    source: lead.source,
+    lead_score: lead.lead_score,
+    partner_tier: lead.partner_tier
+  }));
+}
+
+function getAccountLeadById(_user, leadId) {
+  return db.getFinalQualifiedLeads(null).find((lead) => lead.id === leadId) || null;
+}
+
 function getEvolutionHttpStatus(errorCode, upstreamStatus = 0) {
   if (upstreamStatus === 401 || upstreamStatus === 403) return upstreamStatus;
   if (upstreamStatus === 429) return 429;
@@ -172,7 +206,12 @@ function startServer(port = process.env.PORT || 3000) {
         return;
       }
 
-      if (await handleSaasAuthRoute(req, res, pathname, { parseBody, sendJson })) return;
+      if (await handleSaasAuthRoute(req, res, pathname, {
+        parseBody,
+        sendJson,
+        getLeadCandidates: getAccountLeadCandidates,
+        getLeadById: getAccountLeadById
+      })) return;
 
       const isCronWorker = pathname === "/api/email/batch/worker" && req.method === "POST";
       if (isCronWorker) {

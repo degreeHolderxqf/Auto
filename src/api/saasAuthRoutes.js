@@ -15,6 +15,13 @@ const {
   listUserLeads,
   saveUniqueLeads
 } = require("../services/saasAccessService");
+const {
+  createManualPaymentRequest,
+  getPaymentInstructions,
+  getPaymentState,
+  listPendingManualPayments,
+  reviewManualPayment
+} = require("../services/saasPaymentService");
 const { getSaasPool } = require("../db/saasDatabase");
 const crypto = require("node:crypto");
 
@@ -57,7 +64,12 @@ function sendRouteError(res, error) {
   res.end(JSON.stringify({ success: false, error: message }));
 }
 
-async function handleSaasAuthRoute(req, res, pathname, { parseBody, sendJson }) {
+async function handleSaasAuthRoute(req, res, pathname, {
+  parseBody,
+  sendJson,
+  getLeadCandidates,
+  getLeadById
+}) {
   if (!isAuthRoute(pathname) && !isAccountRoute(pathname)) return false;
   res.setHeader("Cache-Control", "no-store");
   const method = req.method || "GET";
@@ -123,6 +135,35 @@ async function handleSaasAuthRoute(req, res, pathname, { parseBody, sendJson }) 
       return true;
     }
 
+    if (method === "GET" && pathname === "/api/account/discover") {
+      if (typeof getLeadCandidates !== "function") {
+        throw new Error("Account lead discovery is not configured");
+      }
+      const access = await getAccessSummary(pool, user.id);
+      const leads = await getLeadCandidates(pool, user, access);
+      res.setHeader("Cache-Control", "no-store");
+      sendJson(res, 200, { success: true, leads, access });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/account/use-lead") {
+      if (!Number.isInteger(body.id) || body.id < 1 || typeof getLeadById !== "function") {
+        const error = new Error("A valid qualified lead ID is required");
+        error.statusCode = 400;
+        throw error;
+      }
+      const lead = await getLeadById(user, body.id);
+      if (!lead) {
+        const error = new Error("Qualified lead was not found");
+        error.statusCode = 404;
+        throw error;
+      }
+      const result = await saveUniqueLeads(pool, user.id, [lead]);
+      const status = result.blocked ? 402 : 200;
+      sendJson(res, status, { success: !result.blocked, ...result });
+      return true;
+    }
+
     if (method === "POST" && pathname === "/api/account/leads") {
       if (!Array.isArray(body.leads) || body.leads.length > 100) {
         const error = new Error("Provide an array of no more than 100 leads");
@@ -132,6 +173,49 @@ async function handleSaasAuthRoute(req, res, pathname, { parseBody, sendJson }) 
       const result = await saveUniqueLeads(pool, user.id, body.leads);
       const status = result.blocked ? 402 : 200;
       sendJson(res, status, { success: !result.blocked, ...result });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/account/payment") {
+      const [access, order] = await Promise.all([
+        getAccessSummary(pool, user.id),
+        getPaymentState(pool, user.id)
+      ]);
+      sendJson(res, 200, {
+        success: true,
+        access,
+        payment: {
+          ...getPaymentInstructions(),
+          order
+        }
+      });
+      return true;
+    }
+
+    if (method === "POST" && pathname === "/api/account/payment") {
+      const result = await createManualPaymentRequest(pool, user.id, body.reference);
+      sendJson(res, 201, { success: true, ...result });
+      return true;
+    }
+
+    if (method === "GET" && pathname === "/api/auth/admin/payment-orders") {
+      const orders = await listPendingManualPayments(pool, user);
+      sendJson(res, 200, { success: true, orders });
+      return true;
+    }
+
+    const paymentReviewMatch = pathname.match(
+      /^\/api\/auth\/admin\/payment-orders\/([0-9a-f-]{36})\/(approve|reject)$/i
+    );
+    if (method === "POST" && paymentReviewMatch) {
+      const result = await reviewManualPayment(
+        pool,
+        user,
+        paymentReviewMatch[1],
+        paymentReviewMatch[2].toLowerCase() === "approve",
+        body.reason
+      );
+      sendJson(res, 200, { success: true, ...result });
       return true;
     }
 

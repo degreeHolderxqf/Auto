@@ -6,7 +6,7 @@ const {
   saveUniqueLeads
 } = require("../src/services/saasAccessService");
 
-function makeFakePool({ grandfathered = false } = {}) {
+function makeFakePool({ grandfathered = false, admin = false } = {}) {
   const state = { leads: new Map(), usage: new Set() };
   const userId = "00000000-0000-4000-8000-000000000001";
   const launchAt = new Date("2026-11-02T12:00:00.000Z");
@@ -26,11 +26,11 @@ function makeFakePool({ grandfathered = false } = {}) {
           rowCount: 1,
           rows: [{
             id: userId,
-            email_normalized: "user@example.com",
-            role: "USER",
+            email_normalized: admin ? "himanshusoni7899@gmail.com" : "user@example.com",
+            role: admin ? "ADMIN" : "USER",
             registered_at: registeredAt,
             disabled_at: null,
-            admin_user_id: null,
+            admin_user_id: admin ? userId : null,
             payment_launch_at: launchAt,
             has_lifetime_entitlement: false,
             free_leads_used: state.usage.size
@@ -113,6 +113,20 @@ test("grandfathered accounts retain unlimited saves without consuming free quota
   const leads = Array.from({ length: 6 }, (_, index) => ({
     name: `Company ${index}`,
     website: `https://legacy-${index}.example`
+  }));
+
+  const result = await saveUniqueLeads(pool, userId, leads);
+  assert.equal(result.saved.length, 6);
+  assert.equal(result.blocked, false);
+  assert.equal(result.hasLifetimeAccess, true);
+  assert.equal(state.usage.size, 0);
+});
+
+test("the bound super administrator always has unlimited saves without paying", async () => {
+  const { pool, userId, state } = makeFakePool({ admin: true });
+  const leads = Array.from({ length: 6 }, (_, index) => ({
+    name: `Company ${index}`,
+    website: `https://admin-${index}.example`
   }));
 
   const result = await saveUniqueLeads(pool, userId, leads);

@@ -259,11 +259,21 @@ async function listUserLeads(pool, userId, limit = 100) {
   return result.rows;
 }
 
+async function listUserLeadKeys(pool, userId) {
+  const result = await pool.query(
+    "SELECT canonical_key FROM saas_user_leads WHERE user_id = $1",
+    [userId]
+  );
+  return result.rows.map((row) => row.canonical_key);
+}
+
 module.exports = {
   AUTHORIZED_ADMIN_EMAIL,
   FREE_LEAD_LIMIT,
   canonicalLeadKey,
+  getAccountState,
   getAccessSummary,
+  listUserLeadKeys,
   listUserLeads,
   saveUniqueLeads
 };
