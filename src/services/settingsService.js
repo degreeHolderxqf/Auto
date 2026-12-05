@@ -49,6 +49,11 @@ class SettingsService {
       const parsed = Number.parseInt(rawValue, 10);
       return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
     };
+    const readNonNegativeInt = (rawValue, fallback) => {
+      if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") return fallback;
+      const parsed = Number(rawValue);
+      return Number.isInteger(parsed) && parsed >= 0 && parsed <= 100 ? parsed : fallback;
+    };
 
     return {
       // 1. Candidate / User Profile — all user-specific, default to empty.
@@ -74,7 +79,7 @@ class SettingsService {
       shopifyDirectoryUrl: process.env.SHOPIFY_PARTNER_DIRECTORY_URL || "https://www.shopify.com/in/partners/directory/locations/india?minPrice=&maxPrice=&sort=AVERAGE_RATING",
       targetCountry: process.env.TARGET_COUNTRY || "India",
       targetLeads: readPositiveInt(process.env.TARGET_LEADS, 100),
-      minAppRelevanceScore: readPositiveInt(process.env.MIN_APP_RELEVANCE_SCORE, 70),
+      minAppRelevanceScore: readNonNegativeInt(process.env.MIN_APP_RELEVANCE_SCORE, 70),
 
       // 4. Employee Size Verification (Optional)
       minEmployeeCount: config.minEmployeeCount !== undefined ? config.minEmployeeCount : null,
@@ -241,7 +246,13 @@ class SettingsService {
     if (updated.smtpSecure !== undefined) updated.smtpSecure = Boolean(updated.smtpSecure);
     if (updated.dryRun !== undefined) updated.dryRun = Boolean(updated.dryRun);
     if (updated.targetLeads) updated.targetLeads = parseInt(updated.targetLeads, 10);
-    if (updated.minAppRelevanceScore) updated.minAppRelevanceScore = parseInt(updated.minAppRelevanceScore, 10);
+    if (updated.minAppRelevanceScore !== undefined) {
+      const minAppRelevanceScore = Number(updated.minAppRelevanceScore);
+      if (!Number.isInteger(minAppRelevanceScore) || minAppRelevanceScore < 0 || minAppRelevanceScore > 100) {
+        throw new Error("Minimum app relevance score must be between 0 and 100");
+      }
+      updated.minAppRelevanceScore = minAppRelevanceScore;
+    }
 
     if (updated.whatsAppEnabled !== undefined) updated.whatsAppEnabled = Boolean(updated.whatsAppEnabled);
     if (updated.whatsAppDryRun !== undefined) updated.whatsAppDryRun = Boolean(updated.whatsAppDryRun);
@@ -296,7 +307,7 @@ class SettingsService {
     config.batchDelayMs = settings.batchDelayMs;
 
     if (!config.evolution) config.evolution = {};
-    config.evolution.apiUrl = (settings.evolutionApiUrl || "https://evolution-api-latest-h0yy.onrender.com").replace(/\/+$/, "");
+    config.evolution.apiUrl = (settings.evolutionApiUrl || config.evolution.apiUrl || "").replace(/\/+$/, "");
     config.evolution.apiKey = settings.evolutionApiKey || "";
     config.evolution.instanceName = settings.evolutionInstanceName || "job-search";
     config.evolution.enabled = settings.whatsAppEnabled !== undefined ? settings.whatsAppEnabled : true;
@@ -446,7 +457,7 @@ class SettingsService {
    */
   async testEvolutionConnection(customEvolution = {}) {
     const current = this.getSettings(false);
-    const apiUrl = (customEvolution.evolutionApiUrl || current.evolutionApiUrl || "https://evolution-api-latest-h0yy.onrender.com").replace(/\/+$/, "");
+    const apiUrl = (customEvolution.evolutionApiUrl || current.evolutionApiUrl || config.evolution.apiUrl || "").replace(/\/+$/, "");
     let apiKey = customEvolution.evolutionApiKey !== undefined ? customEvolution.evolutionApiKey : current.evolutionApiKey;
     if (isMaskedSecret(apiKey)) {
       apiKey = current.evolutionApiKey;

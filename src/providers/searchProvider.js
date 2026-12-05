@@ -412,7 +412,7 @@ class SearchProvider {
   }
 
   async searchShopifyStores(keywords, country = "India", maxResults = 30) {
-    const limit = Math.max(1, Math.min(Number.parseInt(maxResults, 10) || 30, 100));
+    const limit = Math.max(1, Math.min(Number.parseInt(maxResults, 10) || 30, 5000));
     const locationText = /^(worldwide|global|anywhere|all)$/i.test(country) ? "" : country;
     const normalizedKeywords = String(keywords).trim().replace(/\s+/g, " ");
     const keywordWithLocation = normalizedKeywords && locationText && !new RegExp(`\\b${locationText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(normalizedKeywords)
@@ -525,7 +525,7 @@ class SearchProvider {
 
     data.organic_results.forEach((res) => {
       const text = `${res.title || ""} ${res.snippet || ""}`;
-      const emails = validator.extractEmails(text);
+      const emails = validator.extractOutreachEmails(text);
       emails.forEach((email) => {
         discoveredContacts.push({
           email,

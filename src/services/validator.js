@@ -37,7 +37,9 @@ const GENERAL_PREFIXES = [
 ];
 
 const AVOID_PREFIXES = [
-  "support", "sales", "billing", "accounts", "admin", "help", "care", "customercare", "privacy", "noreply", "no-reply"
+  "support", "customersupport", "customerservice", "customercare", "helpdesk",
+  "helpcenter", "helpcentre", "servicedesk", "service", "sales", "billing",
+  "accounts", "admin", "help", "care", "privacy", "noreply", "no-reply"
 ];
 
 const validator = {
@@ -112,6 +114,22 @@ const validator = {
     return Array.from(valid);
   },
 
+  extractOutreachEmails(text) {
+    return this.extractEmails(text).filter((email) => this.isOutreachEligibleEmail(email));
+  },
+
+  isOutreachEligibleEmail(email, emailType = null) {
+    if (!email || typeof email !== "string") return false;
+    const normalizedType = typeof emailType === "string" ? emailType.toLowerCase() : "";
+    return !normalizedType.includes("support")
+      && !normalizedType.includes("sales")
+      && this.classifyEmailType(email) !== "Support / Sales";
+  },
+
+  getOutreachBlockedEmailPrefixes() {
+    return AVOID_PREFIXES;
+  },
+
   /**
    * Classify email contact type & priority
    */
@@ -131,15 +149,15 @@ const validator = {
       }
     }
 
-    for (const prefix of GENERAL_PREFIXES) {
-      if (local === prefix || local.startsWith(prefix)) {
-        return "General";
-      }
-    }
-
     for (const prefix of AVOID_PREFIXES) {
       if (local === prefix || local.startsWith(prefix)) {
         return "Support / Sales";
+      }
+    }
+
+    for (const prefix of GENERAL_PREFIXES) {
+      if (local === prefix || local.startsWith(prefix)) {
+        return "General";
       }
     }
 

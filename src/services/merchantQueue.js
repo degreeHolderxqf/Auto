@@ -8,6 +8,7 @@ const emailTemplates = require("./emailTemplates");
 const emailSender = require("./emailSender");
 const whatsappWorkflow = require("../workflows/whatsappWorkflow");
 const whatsappGenerator = require("./whatsappGenerator");
+const validator = require("./validator");
 
 const MIN_DELAY_MS = 2 * 60 * 1000;
 const MAX_DELAY_MS = 5 * 60 * 1000;
@@ -63,12 +64,16 @@ class MerchantQueue {
         const contacts = db.getContactsByCompanyId(companyId);
         const contact = contacts.find((item) => item.email === lead?.email) || contacts[0] || null;
         const recipient = this.channel === "email"
-          ? lead?.email || null
+          ? lead?.email && validator.isOutreachEligibleEmail(lead.email, lead.contact_email_type)
+            ? lead.email
+            : null
           : lead?.normalized_phone || lead?.phone || null;
         const error = !lead
           ? `Merchant lead ${companyId} was not found`
           : !recipient
-            ? this.channel === "email" ? "No contact email is available" : "No phone number is available"
+            ? this.channel === "email"
+              ? lead.email ? "Customer-support or sales email is not eligible for outreach" : "No contact email is available"
+              : "No phone number is available"
             : null;
         const status = error ? "SKIPPED" : "PENDING";
         if (error) skippedCount.value++;
@@ -298,6 +303,9 @@ class MerchantQueue {
     if (this.channel === "email") {
       if (!leadForTemplate.contact_email) {
         return { success: false, skipped: true, error: "No contact email is available" };
+      }
+      if (!validator.isOutreachEligibleEmail(leadForTemplate.contact_email, lead.contact_email_type)) {
+        return { success: false, skipped: true, error: "Customer-support or sales email is not eligible for outreach" };
       }
       if (db.hasBeenContacted(leadForTemplate.contact_email, item.company_id)) {
         return { success: false, skipped: true, error: "This email or merchant has already been contacted" };

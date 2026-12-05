@@ -24,7 +24,7 @@ class EvolutionGoClient {
     const settingsService = require("./settingsService");
     const settings = settingsService.getSettings(false);
     const merged = {
-      apiUrl: settings.evolutionApiUrl || config.evolution.apiUrl || "https://evolution-api-latest-h0yy.onrender.com",
+      apiUrl: settings.evolutionApiUrl || config.evolution.apiUrl || "",
       apiKey: settings.evolutionApiKey !== undefined ? settings.evolutionApiKey : config.evolution.apiKey,
       instanceName: settings.evolutionInstanceName || config.evolution.instanceName || "job-search",
       enabled: settings.whatsAppEnabled !== undefined ? settings.whatsAppEnabled : config.evolution.enabled,
@@ -818,29 +818,45 @@ class EvolutionGoClient {
     const nested = source.instance || source.data || source;
     const rawState =
       nested.state ||
+      nested.State ||
       nested.status ||
+      nested.Status ||
       nested.connectionStatus ||
+      nested.ConnectionStatus ||
       source.state ||
+      source.State ||
       source.status ||
+      source.Status ||
       source.connectionStatus ||
+      source.ConnectionStatus ||
+      null;
+    const loggedInFlag =
+      nested.loggedIn ??
+      nested.LoggedIn ??
+      source.loggedIn ??
+      source.LoggedIn ??
       null;
     const connectedFlag =
       nested.connected ??
-      nested.loggedIn ??
+      nested.Connected ??
+      loggedInFlag ??
       source.connected ??
-      source.loggedIn ??
+      source.Connected ??
       null;
-    const jid = nested.jid || source.jid || nested.ownerJid || source.ownerJid || null;
+    const jid = nested.jid || nested.Jid || source.jid || source.Jid || nested.ownerJid || nested.OwnerJid || source.ownerJid || source.OwnerJid || null;
 
     let state = rawState ? String(rawState).toUpperCase() : null;
     if (!state) {
-      if (connectedFlag === true && jid) state = "CONNECTED";
+      if (loggedInFlag === true || (connectedFlag === true && jid)) state = "CONNECTED";
       else if (connectedFlag === true) state = "CONNECTING";
       else state = "DISCONNECTED";
     }
 
     if (state === "OPEN") {
       return { connected: true, state: "OPEN" };
+    }
+    if (loggedInFlag === false) {
+      return { connected: false, state: state || "DISCONNECTED" };
     }
     if (state === "CONNECTED" || state === "ONLINE" || state === "LOGGED_IN") {
       return { connected: true, state: "CONNECTED" };
@@ -851,7 +867,8 @@ class EvolutionGoClient {
     return { connected: false, state: state || "DISCONNECTED" };
   }
 
-  async getQrCode(customInstanceName = null) {
+  async getQrCode(customInstanceName = null, options = {}) {
+    const { createIfMissing = true } = options;
     const apiConfig = this.getApiConfig();
     const name = customInstanceName || apiConfig.instanceName;
 
@@ -907,12 +924,27 @@ class EvolutionGoClient {
       };
     }
 
-    // If instance exists but is in 'close' or DISCONNECTED state, it needs to be recreated
-    // because the QR code has expired and WhatsApp can't link to it
-    const staleStates = ["close", "CLOSED", "DISCONNECTED", "DISCONNECT"];
-    const needsRecreate = stateRes.exists && stateRes.state && staleStates.includes(stateRes.state.toUpperCase());
+    // A disconnected instance can still be waiting for QR pairing. Recreate it only
+    // when the user explicitly starts a new connection; refreshes must first check
+    // whether Evolution GO still has a QR code for the existing instance.
+    const staleStates = ["CLOSE", "CLOSED", "DISCONNECT"];
+    const needsRecreate = createIfMissing
+      && stateRes.exists
+      && stateRes.state
+      && staleStates.includes(stateRes.state.toUpperCase());
 
     if (needsRecreate) {
+      if (!createIfMissing) {
+        return {
+          ok: false,
+          success: false,
+          error: "QR_EXPIRED",
+          status: 409,
+          details: "The current WhatsApp QR session expired. Start a new connection to generate another QR code.",
+          instanceName: name
+        };
+      }
+
       logger.info(`[EVOLUTION] Instance "${name}" is in stale state "${stateRes.state}". Deleting and recreating...`);
       try {
         await this.deleteInstance(name);
@@ -924,6 +956,17 @@ class EvolutionGoClient {
     }
 
     if (!stateRes.exists) {
+      if (!createIfMissing) {
+        return {
+          ok: false,
+          success: false,
+          error: "INSTANCE_NOT_FOUND",
+          status: 404,
+          details: `No existing Evolution instance "${name}" was found to refresh.`,
+          instanceName: name
+        };
+      }
+
       const createRes = await this.createInstance(name, apiConfig, health.profile);
       if (!createRes.ok) {
         return this.toQrFailure(createRes, "INSTANCE_CREATE_FAILED", name, health);
@@ -977,9 +1020,8 @@ class EvolutionGoClient {
     const isGo = profile === PROFILE_GO;
     const attempts = isGo
       ? [
-          { endpoint: `/instance/${pathName}/qrcode`, method: "GET", apiKey: apiConfig.apiKey, label: "go-path-qrcode" },
-          { endpoint: "/instance/connect", method: "POST", apiKey: instanceToken || apiConfig.apiKey, label: "go-connect" },
-          { endpoint: "/instance/qr", method: "GET", apiKey: instanceToken || apiConfig.apiKey, label: "go-qr" }
+          { endpoint: "/instance/qr", method: "GET", apiKey: instanceToken || apiConfig.apiKey, label: "go-qr" },
+          { endpoint: `/instance/${pathName}/qrcode`, method: "GET", apiKey: apiConfig.apiKey, label: "go-path-qrcode" }
         ]
       : [
           { endpoint: `/instance/connect/${pathName}`, method: "GET", apiKey: apiConfig.apiKey, label: "v2-connect" },
@@ -1020,9 +1062,6 @@ class EvolutionGoClient {
         }
 
         qrMissing = res;
-        if (attempt.label === "go-connect") {
-          await this.sleep(750);
-        }
         continue;
       }
 
@@ -1254,7 +1293,8 @@ class EvolutionGoClient {
         ok: false,
         error: this.humanizeError(health.error, health.status, health.message),
         errorCode: health.error,
-        status: health.status
+        status: health.status,
+        phase: "health_check"
       };
     }
 
@@ -1291,7 +1331,8 @@ class EvolutionGoClient {
       ok: false,
       status: res.status,
       errorCode: res.errorCode,
-      error: res.error || "Failed to send WhatsApp message through Evolution API"
+      error: res.error || "Failed to send WhatsApp message through Evolution API",
+      phase: "send_message"
     };
   }
 
@@ -1323,7 +1364,8 @@ class EvolutionGoClient {
         ok: false,
         error: this.humanizeError(health.error, health.status, health.message),
         errorCode: health.error,
-        status: health.status
+        status: health.status,
+        phase: "health_check"
       };
     }
 
@@ -1362,7 +1404,8 @@ class EvolutionGoClient {
       ok: false,
       status: res.status,
       errorCode: res.errorCode,
-      error: res.error || "Failed to send resume through Evolution API"
+      error: res.error || "Failed to send resume through Evolution API",
+      phase: "send_document"
     };
   }
 

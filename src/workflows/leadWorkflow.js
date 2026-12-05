@@ -119,7 +119,7 @@ async function runLeadGeneration(options = {}) {
   }
 
   const targetLeads = options.target || config.targetLeads || 100;
-  const minRelevance = options.minAppRelevanceScore || config.minAppRelevanceScore || 70;
+  const minRelevance = options.minAppRelevanceScore ?? config.minAppRelevanceScore ?? 70;
 
   logger.section(`100-Lead Generation Engine (Target: ${targetLeads} Qualified Leads)`);
 

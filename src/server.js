@@ -24,6 +24,10 @@ const { runLeadGeneration } = require("./workflows/leadWorkflow");
 const { runSend } = require("./workflows/sendWorkflow");
 const { parseRequestBody } = require("./utils/requestBody");
 const {
+  isEvolutionWebhookSecretConfigured,
+  isEvolutionWebhookAuthorized
+} = require("./services/evolutionWebhookAuth");
+const {
   estimateStoreRevenue,
   formatRevenueValue,
   convertRevenueToStoreCurrency
@@ -213,10 +217,12 @@ function startServer(port = process.env.PORT || 3000) {
         getLeadById: getAccountLeadById
       })) return;
 
-      const isCronWorker = pathname === "/api/email/batch/worker" && req.method === "POST";
+      const isCronWorker = pathname === "/api/email/batch/worker"
+        && (req.method === "GET" || req.method === "POST");
+      const isEvolutionWebhook = pathname === "/api/webhooks/evolution" && req.method === "POST";
       if (isCronWorker) {
         if (!authorizeCronRequest(req) && !await authenticateLegacyRequest(req, res, sendJson)) return;
-      } else if (pathname !== "/health" && !await authenticateLegacyRequest(req, res, sendJson)) {
+      } else if (pathname !== "/health" && !isEvolutionWebhook && !await authenticateLegacyRequest(req, res, sendJson)) {
         return;
       }
 
@@ -237,6 +243,7 @@ function startServer(port = process.env.PORT || 3000) {
 
       // 2. Stats API
       if (pathname === "/api/stats") {
+        require("./services/settingsService").getSettings(false);
         const stats = db.getStatistics();
         const database = db.getRawDb();
 
@@ -258,6 +265,7 @@ function startServer(port = process.env.PORT || 3000) {
       // Dashboard metric detail lists. These rows power the clickable cards
       // and preserve one row per email contact or sent-email record where needed.
       if (pathname === "/api/dashboard/records" && req.method === "GET") {
+        require("./services/settingsService").getSettings(false);
         const metric = url.searchParams.get("metric") || "";
         const validMetrics = new Set([
           "discovered",
@@ -298,6 +306,7 @@ function startServer(port = process.env.PORT || 3000) {
 
       // 3. Leads List API (Filtered & Paginated)
       if (pathname === "/api/leads" && req.method === "GET") {
+        require("./services/settingsService").getSettings(false);
         const limitParam = url.searchParams.get("limit");
         const limit = limitParam && limitParam !== "all" ? parseInt(limitParam, 10) : null;
         const statusFilter = url.searchParams.get("status");
@@ -671,56 +680,22 @@ function startServer(port = process.env.PORT || 3000) {
           };
         }));
 
-        // Validate SMTP credentials before accepting the batch.
-        if (!dryRun) {
-          const settingsService = require("./services/settingsService");
-          const smtpTest = await settingsService.testSmtpConnection({});
-          if (!smtpTest.success) {
-            sendError(res, 400, `SMTP is not configured or credentials are invalid: ${smtpTest.error}`);
-            return;
-          }
-        }
-
         // Create the batch — items are pre-loaded into email_batch_items as PENDING.
         const batchId = emailSender.createBatch(batchItems, { dryRun });
-
-        // Process the first chunk synchronously within the Vercel function
-        // budget. On serverless, the function may be killed before the chunk
-        // completes — but progress is checkpointed after every email so a
-        // cron-triggered resume picks up exactly where we left off. The
-        // /api/email/batch/:id/resume endpoint also serves as a manual kick.
-        // On a long-running local process, scheduleNextChunk chains additional
-        // chunks automatically.
-        let chunkResult;
-        try {
-          chunkResult = await emailSender.processBatchChunk(batchId, { verify: true });
-        } catch (err) {
-          logger.error(`First chunk failed for batch ${batchId}:`, err);
-          db.failEmailBatch(batchId, err.message);
-          sendError(res, 500, `Batch started but failed: ${err.message}`);
-          return;
-        }
-
-        // On local (non-serverless) runs, chain additional chunks in-process.
-        // On Vercel, this is a no-op because the process will be reaped.
-        if (chunkResult && chunkResult.moreWork && !process.env.VERCEL) {
-          emailSender.scheduleNextChunk(batchId, 500);
-        }
-
-        const finalBatch = db.getEmailBatch(batchId);
+        if (!process.env.VERCEL) emailSender.scheduleNextChunk(batchId, 100);
         sendJson(res, 200, {
           success: true,
           message: dryRun
-            ? "Dry-run batch simulation started"
-            : "Live batch outreach started",
+            ? "Dry-run batch queued"
+            : "Live batch outreach queued",
           templateId,
           batchId,
-          status: finalBatch ? finalBatch.status : "PROCESSING",
+          status: "PROCESSING",
           results: {
             total: batchItems.length,
-            sent: finalBatch ? finalBatch.sent : 0,
-            failed: finalBatch ? finalBatch.failed : 0,
-            pending: finalBatch ? finalBatch.pending : batchItems.length,
+            sent: 0,
+            failed: 0,
+            pending: batchItems.length,
             dryRun
           }
         });
@@ -729,7 +704,7 @@ function startServer(port = process.env.PORT || 3000) {
 
       // ── NEW: Batch Status API ──────────────────────────────────────────────
       // GET /api/email/batch/:id
-      if (pathname.match(/^\/api\/email\/batch\/([^/]+)$/) && req.method === "GET") {
+      if (pathname.match(/^\/api\/email\/batch\/(?!worker$)([^/]+)$/) && req.method === "GET") {
         const batchId = pathname.match(/^\/api\/email\/batch\/([^/]+)$/)[1];
         const batch = db.getEmailBatch(batchId);
         if (!batch) {
@@ -791,7 +766,7 @@ function startServer(port = process.env.PORT || 3000) {
           return;
         }
         // Already processing — just trigger a chunk.
-        const result = await emailSender.processBatchChunk(batchId, { verify: true });
+        const result = await emailSender.processBatchChunk(batchId, { verify: true, chunkSize: 1, wallMs: 25000 });
         if (result.moreWork) {
           emailSender.scheduleNextChunk(batchId, 500);
         }
@@ -831,7 +806,8 @@ function startServer(port = process.env.PORT || 3000) {
       // Designed for Vercel Cron. Requests require CRON_SECRET or an admin session.
       // Add to vercel.json:
       //   { "path": "/api/email/batch/worker", "schedule": "* * * * *" }
-      if (pathname === "/api/email/batch/worker" && req.method === "POST") {
+      if (pathname === "/api/email/batch/worker"
+        && (req.method === "GET" || req.method === "POST")) {
         const database = db.getRawDb();
         // Find batches stuck in PROCESSING that haven't been updated in 90s
         // (they may have been orphaned by a killed Vercel function).
@@ -857,7 +833,7 @@ function startServer(port = process.env.PORT || 3000) {
               UPDATE email_batch_items SET status = 'PENDING'
               WHERE batch_id = ? AND status = 'PROCESSING'
             `).run(batch.id);
-            await emailSender.processBatchChunk(batch.id, { verify: false });
+            await emailSender.processBatchChunk(batch.id, { verify: false, chunkSize: 1, wallMs: 25000 });
             resumed++;
           } catch (err) {
             logger.error(`Worker: failed to resume batch ${batch.id}:`, err);
@@ -1044,6 +1020,10 @@ function startServer(port = process.env.PORT || 3000) {
           sendError(res, 400, "No lead IDs provided for WhatsApp batch send");
           return;
         }
+        if (leadIds.length > 1) {
+          sendError(res, 400, "Send one WhatsApp recipient per request; the dashboard handles paced batches.");
+          return;
+        }
 
         const results = await whatsappWorkflow.sendBatch(leadIds, null, {
           templateId: body.templateId
@@ -1061,9 +1041,19 @@ function startServer(port = process.env.PORT || 3000) {
 
       // 14. Webhook for Evolution Go (Incoming replies & status)
       if (pathname === "/api/webhooks/evolution" && req.method === "POST") {
+        const webhookSecret = process.env.EVOLUTION_WEBHOOK_SECRET;
+        if (!isEvolutionWebhookSecretConfigured(webhookSecret)) {
+          logger.error("Evolution webhook authentication is not configured");
+          sendJson(res, 503, { success: false, error: "Webhook authentication is not configured" });
+          return;
+        }
+        if (!isEvolutionWebhookAuthorized(req, webhookSecret)) {
+          sendJson(res, 401, { success: false, error: "Unauthorized" });
+          return;
+        }
+
         try {
           const body = await parseBody(req);
-          logger.info("[Evolution Go Webhook]", JSON.stringify(body).substring(0, 200));
 
           const event = body.event || body.type;
           const data = body.data || body;
@@ -1088,10 +1078,10 @@ function startServer(port = process.env.PORT || 3000) {
             const isOptOut = optOutKeywords.some((kw) => upperText === kw || upperText.startsWith(kw + " ") || upperText.startsWith(kw + "."));
 
             if (isOptOut) {
-              logger.warn(`WhatsApp opt-out detected from +${senderPhone}: "${textContent}"`);
+              logger.warn("WhatsApp opt-out detected from authenticated Evolution Go webhook");
               db.updateWhatsAppStatusByPhone(senderPhone, "OPTED_OUT");
             } else {
-              logger.info(`WhatsApp reply received from +${senderPhone}: "${textContent}"`);
+              logger.info("WhatsApp reply received from authenticated Evolution Go webhook");
               db.updateWhatsAppStatusByPhone(senderPhone, "REPLIED");
             }
           }
@@ -1099,7 +1089,7 @@ function startServer(port = process.env.PORT || 3000) {
           sendJson(res, 200, { success: true, received: true });
         } catch (err) {
           logger.error("Error processing Evolution Go webhook:", err.message);
-          sendJson(res, 200, { success: false, error: err.message });
+          sendJson(res, 500, { success: false, error: "Webhook processing failed" });
         }
         return;
       }
@@ -1564,8 +1554,8 @@ function startServer(port = process.env.PORT || 3000) {
       if (pathname === "/api/actions/leads" && req.method === "POST") {
         const body = await parseBody(req);
         const target = body.target ? parseInt(body.target, 10) : 100;
-        if (!Number.isInteger(target) || target < 1 || target > 1000) {
-          sendError(res, 400, "target must be an integer between 1 and 1000");
+        if (!Number.isInteger(target) || target < 1 || target > 5000) {
+          sendError(res, 400, "target must be an integer between 1 and 5000");
           return;
         }
         const source = body.source;

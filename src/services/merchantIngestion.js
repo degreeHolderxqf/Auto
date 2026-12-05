@@ -92,6 +92,10 @@ class MerchantIngestion {
       logger.warn(`Row ${rowIndex}: Ignoring an invalid contact email`);
       lead.contact_email = "";
     }
+    if (lead.contact_email && !validator.isOutreachEligibleEmail(lead.contact_email, lead.contact_email_type)) {
+      logger.warn(`Row ${rowIndex}: Ignoring a customer-support or sales email for outreach`);
+      lead.contact_email = "";
+    }
 
     // Parse installed_apps (can be comma-separated or JSON)
     const rawApps = value("installed_apps", "installed apps", "apps");

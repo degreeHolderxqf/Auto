@@ -4,6 +4,19 @@ const path = require("path");
 const config = require("../config");
 const { runMigrations } = require("./migrations");
 const logger = require("../services/logger");
+const validator = require("../services/validator");
+
+function outreachContactPredicate(alias) {
+  const localPart = `lower(replace(replace(replace(replace(substr(${alias}.email, 1, instr(${alias}.email, '@') - 1), '.', ''), '-', ''), '_', ''), '+', ''))`;
+  const blockedPrefixes = validator.getOutreachBlockedEmailPrefixes()
+    .map((prefix) => prefix.replace(/[^a-z]/gi, ""))
+    .filter(Boolean);
+  return [
+    `lower(trim(coalesce(${alias}.email_type, ''))) NOT LIKE '%support%'`,
+    `lower(trim(coalesce(${alias}.email_type, ''))) NOT LIKE '%sales%'`,
+    ...blockedPrefixes.map((prefix) => `${localPart} NOT LIKE '${prefix}%'`)
+  ].join(" AND ");
+}
 
 let dbInstance = null;
 
@@ -762,14 +775,16 @@ const db = {
   getContactsByCompanyId(companyId) {
     const database = getDatabase();
     const stmt = database.prepare("SELECT * FROM contacts WHERE company_id = ? ORDER BY CASE confidence WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END");
-    return stmt.all(companyId);
+    return stmt.all(companyId).filter((contact) =>
+      validator.isOutreachEligibleEmail(contact.email, contact.email_type)
+    );
   },
 
   getBestContactForCompany(companyId) {
     const database = getDatabase();
     const stmt = database.prepare(`
       SELECT * FROM contacts 
-      WHERE company_id = ? 
+      WHERE company_id = ? AND ${outreachContactPredicate("contacts")}
       ORDER BY 
         CASE confidence WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END,
         CASE email_type WHEN 'HR / Recruitment' THEN 1 WHEN 'Hiring Management' THEN 2 ELSE 3 END
@@ -942,8 +957,9 @@ const db = {
       clauses.push(`(c.employee_count_status = 'QUALIFIED' OR c.employee_count_status IS NULL)`);
     }
 
-    // Eligible for outreach only when a contact with an email exists
-    clauses.push(`ct.email IS NOT NULL`);
+    // Keep the dashboard queue consistent with the send workflow.
+    clauses.push(`NULLIF(TRIM(ct.email), '') IS NOT NULL`);
+    clauses.push(`ct.confidence IN ('HIGH', 'MEDIUM')`);
 
     // Exclude companies that have already been emailed
     clauses.push(`c.id NOT IN (SELECT DISTINCT company_id FROM email_logs WHERE status IN ('SENT', 'DRY_RUN_SENT'))`);
@@ -991,14 +1007,17 @@ const db = {
         ct.source_url as email_source_url
       FROM companies c
       LEFT JOIN merchant_revenue_estimates r ON r.company_id = c.id
-      LEFT JOIN (
-        SELECT * FROM contacts
-        GROUP BY company_id
-        HAVING min(
-          CASE confidence WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END * 10 +
-          CASE email_type WHEN 'HR / Recruitment' THEN 1 WHEN 'Hiring Management' THEN 2 ELSE 3 END
-        )
-      ) ct ON ct.company_id = c.id
+      LEFT JOIN contacts ct ON ct.id = (
+        SELECT candidate.id
+        FROM contacts candidate
+        WHERE candidate.company_id = c.id
+          AND ${outreachContactPredicate("candidate")}
+        ORDER BY
+          CASE candidate.confidence WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END,
+          CASE candidate.email_type WHEN 'HR / Recruitment' THEN 1 WHEN 'Hiring Management' THEN 2 ELSE 3 END,
+          candidate.id
+        LIMIT 1
+      )
       WHERE ${whereSql}
       ORDER BY c.lead_score DESC, c.app_relevance_score DESC, c.rating DESC
     `;
@@ -1029,12 +1048,14 @@ const db = {
     const threshold = Number(config.minEmployeeCount) || 0;
     const bestContactJoin = `
       LEFT JOIN contacts bc ON bc.id = (
-        SELECT id
-        FROM contacts
-        WHERE company_id = c.id
+        SELECT candidate.id
+        FROM contacts candidate
+        WHERE candidate.company_id = c.id
+          AND ${outreachContactPredicate("candidate")}
         ORDER BY
-          CASE confidence WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END,
-          CASE email_type WHEN 'HR / Recruitment' THEN 1 WHEN 'Hiring Management' THEN 2 ELSE 3 END
+          CASE candidate.confidence WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END,
+          CASE candidate.email_type WHEN 'HR / Recruitment' THEN 1 WHEN 'Hiring Management' THEN 2 ELSE 3 END,
+          candidate.id
         LIMIT 1
       )
     `;
@@ -1217,14 +1238,17 @@ const db = {
     const query = `
       SELECT count(*) as count
       FROM companies c
-      LEFT JOIN (
-        SELECT * FROM contacts
-        GROUP BY company_id
-        HAVING min(
-          CASE confidence WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END * 10 +
-          CASE email_type WHEN 'HR / Recruitment' THEN 1 WHEN 'Hiring Management' THEN 2 ELSE 3 END
-        )
-      ) ct ON ct.company_id = c.id
+      LEFT JOIN contacts ct ON ct.id = (
+        SELECT candidate.id
+        FROM contacts candidate
+        WHERE candidate.company_id = c.id
+          AND ${outreachContactPredicate("candidate")}
+        ORDER BY
+          CASE candidate.confidence WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END,
+          CASE candidate.email_type WHEN 'HR / Recruitment' THEN 1 WHEN 'Hiring Management' THEN 2 ELSE 3 END,
+          candidate.id
+        LIMIT 1
+      )
       WHERE ${whereSql}
     `;
     return database.prepare(query).get(...params).count;
@@ -1354,6 +1378,7 @@ const db = {
       duplicates,
       employeeVerified,
       minEmployeeCount: threshold && threshold > 0 ? threshold : null,
+      minAppRelevanceScore: Number(config.minAppRelevanceScore) || 0,
       employeeTooLow,
       employeeUncertain,
       employeeConflicting,
@@ -1478,15 +1503,119 @@ const db = {
     );
 
     // Update company whatsapp_status
-    if (logData.status === "SENT" || logData.status === "DRY_RUN_SENT") {
+    if (logData.status === "SENT") {
       database.prepare("UPDATE companies SET whatsapp_status = 'SENT', updated_at = datetime('now') WHERE id = ?").run(logData.company_id);
     } else if (logData.status === "FAILED") {
       database.prepare("UPDATE companies SET whatsapp_status = 'FAILED', updated_at = datetime('now') WHERE id = ?").run(logData.company_id);
+    } else if (logData.status === "UNKNOWN" || logData.status === "SENDING") {
+      database.prepare("UPDATE companies SET whatsapp_status = ?, updated_at = datetime('now') WHERE id = ?").run(logData.status, logData.company_id);
     } else if (logData.status === "OPTED_OUT") {
       database.prepare("UPDATE companies SET whatsapp_status = 'OPTED_OUT', updated_at = datetime('now') WHERE id = ?").run(logData.company_id);
     }
 
     return Number(res.lastInsertRowid);
+  },
+
+  /**
+   * Atomically reserve a live WhatsApp send. SENDING and UNKNOWN rows block a
+   * second attempt because the provider may still accept the first request.
+   */
+  reserveWhatsAppMessage(logData, delayMs = 0) {
+    const database = getDatabase();
+    const cleanPhone = String(logData.phone || "").replace(/\D/g, "");
+    const companyId = Number(logData.company_id);
+    const now = Date.now();
+
+    database.exec("BEGIN IMMEDIATE;");
+    try {
+      const optedOut = database.prepare(`
+        SELECT 1 FROM whatsapp_logs
+        WHERE (phone = ? OR REPLACE(REPLACE(REPLACE(phone, '+', ''), '-', ''), ' ', '') = ?)
+          AND status = 'OPTED_OUT'
+        LIMIT 1
+      `).get(logData.phone, cleanPhone);
+      if (optedOut) {
+        database.exec("COMMIT;");
+        return { ok: false, reason: "OPTED_OUT" };
+      }
+
+      const existing = database.prepare(`
+        SELECT status FROM whatsapp_logs
+        WHERE (company_id = ? OR phone = ? OR REPLACE(REPLACE(REPLACE(phone, '+', ''), '-', ''), ' ', '') = ?)
+          AND status IN ('SENT', 'SENDING', 'UNKNOWN')
+        ORDER BY id DESC
+        LIMIT 1
+      `).get(companyId, logData.phone, cleanPhone);
+      if (existing) {
+        database.exec("COMMIT;");
+        return { ok: false, reason: existing.status };
+      }
+
+      const rateLimit = database.prepare(
+        "SELECT next_send_at FROM whatsapp_outreach_rate_limit WHERE id = 1"
+      ).get();
+      const retryAfterMs = Math.max(0, Number(rateLimit?.next_send_at || 0) - now);
+      if (retryAfterMs > 0) {
+        database.exec("COMMIT;");
+        return { ok: false, reason: "RATE_LIMITED", retryAfterMs };
+      }
+
+      const inserted = database.prepare(`
+        INSERT INTO whatsapp_logs (
+          company_id, contact_id, phone, message, status, message_id, error, sent_at
+        ) VALUES (?, ?, ?, ?, 'SENDING', NULL, NULL, datetime('now'))
+      `).run(
+        companyId,
+        logData.contact_id || null,
+        logData.phone,
+        logData.message
+      );
+      const nextSendAt = now + Math.max(0, Number(delayMs) || 0);
+      database.prepare(
+        "UPDATE whatsapp_outreach_rate_limit SET next_send_at = ? WHERE id = 1"
+      ).run(nextSendAt);
+      database.prepare(
+        "UPDATE companies SET whatsapp_status = 'SENDING', updated_at = datetime('now') WHERE id = ?"
+      ).run(companyId);
+      database.exec("COMMIT;");
+      return { ok: true, logId: Number(inserted.lastInsertRowid), nextSendAt };
+    } catch (error) {
+      try { database.exec("ROLLBACK;"); } catch { /* transaction already closed */ }
+      throw error;
+    }
+  },
+
+  updateWhatsAppMessageLog(logId, { status, messageId = null, error = null } = {}) {
+    const database = getDatabase();
+    const log = database.prepare(
+      "SELECT company_id FROM whatsapp_logs WHERE id = ?"
+    ).get(logId);
+    if (!log) return false;
+
+    database.prepare(`
+      UPDATE whatsapp_logs
+      SET status = ?, message_id = ?, error = ?, sent_at = datetime('now')
+      WHERE id = ?
+    `).run(status, messageId, error, logId);
+
+    if (["SENT", "FAILED", "SENDING", "UNKNOWN", "OPTED_OUT"].includes(status)) {
+      database.prepare(
+        "UPDATE companies SET whatsapp_status = ?, updated_at = datetime('now') WHERE id = ?"
+      ).run(status, log.company_id);
+    }
+    return true;
+  },
+
+  getWhatsAppSendBlock(companyId, phone = null) {
+    const database = getDatabase();
+    const cleanPhone = phone ? String(phone).replace(/\D/g, "") : "";
+    return database.prepare(`
+      SELECT status FROM whatsapp_logs
+      WHERE ((company_id = ? AND ? IS NOT NULL) OR phone = ? OR REPLACE(REPLACE(REPLACE(phone, '+', ''), '-', ''), ' ', '') = ?)
+        AND status IN ('SENT', 'SENDING', 'UNKNOWN')
+      ORDER BY id DESC
+      LIMIT 1
+    `).get(companyId || null, companyId || null, phone || "", cleanPhone) || null;
   },
 
   getAllWhatsAppLogs() {
@@ -1532,7 +1661,7 @@ const db = {
   isWhatsAppContacted(companyId, phone = null) {
     const database = getDatabase();
     if (companyId) {
-      const stmt = database.prepare("SELECT 1 FROM whatsapp_logs WHERE company_id = ? AND status IN ('SENT', 'DRY_RUN_SENT') LIMIT 1");
+      const stmt = database.prepare("SELECT 1 FROM whatsapp_logs WHERE company_id = ? AND status IN ('SENT', 'SENDING', 'UNKNOWN') LIMIT 1");
       if (stmt.get(companyId)) return true;
     }
     if (phone) {
@@ -1540,7 +1669,7 @@ const db = {
       const stmt = database.prepare(`
         SELECT 1 FROM whatsapp_logs 
         WHERE (phone = ? OR REPLACE(REPLACE(REPLACE(phone, '+', ''), '-', ''), ' ', '') = ?)
-          AND status IN ('SENT', 'DRY_RUN_SENT') 
+          AND status IN ('SENT', 'SENDING', 'UNKNOWN')
         LIMIT 1
       `);
       if (stmt.get(phone, cleanPhone)) return true;

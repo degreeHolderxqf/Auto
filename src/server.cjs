@@ -25,6 +25,10 @@ const os = require("node:os");
 const fs = require("node:fs");
 const resumeStorage = require("./services/resumeStorage");
 const { parseRequestBody } = require("./utils/requestBody");
+const {
+  isEvolutionWebhookSecretConfigured,
+  isEvolutionWebhookAuthorized
+} = require("./services/evolutionWebhookAuth");
 
 // On Vercel, the only writable directory is /tmp. Route the SQLite database there.
 const IS_VERCEL = process.env.VERCEL === "1";
@@ -344,7 +348,54 @@ module.exports = async function handler(req, res) {
     const saasAuthRoutes = require("./api/saasAuthRoutes");
     if (await saasAuthRoutes.handleSaasAuthRoute(req, res, pathname, { parseBody, sendJson })) return;
 
-    const isCronWorker = pathname === "/api/email/batch/worker" && method === "POST";
+    if (pathname === "/api/webhooks/evolution" && method === "POST") {
+      const webhookSecret = process.env.EVOLUTION_WEBHOOK_SECRET;
+      if (!isEvolutionWebhookSecretConfigured(webhookSecret)) {
+        safeLogger.error("Evolution webhook authentication is not configured");
+        sendJson(res, 503, { success: false, error: "Webhook authentication is not configured" });
+        return;
+      }
+      if (!isEvolutionWebhookAuthorized(req, webhookSecret)) {
+        sendJson(res, 401, { success: false, error: "Unauthorized" });
+        return;
+      }
+
+      try {
+        const body = await parseBody(req);
+        const data = body.data || body;
+        const messageObj = data.message || (data.messages && data.messages[0]);
+        const remoteJid = data.key?.remoteJid || (messageObj && messageObj.key?.remoteJid);
+        const fromMe = data.key?.fromMe || (messageObj && messageObj.key?.fromMe);
+
+        if (remoteJid && !fromMe) {
+          const senderPhone = remoteJid.split("@")[0];
+          const textContent =
+            messageObj?.conversation ||
+            messageObj?.extendedTextMessage?.text ||
+            messageObj?.text ||
+            "";
+          const upperText = String(textContent).trim().toUpperCase();
+          const optOutKeywords = ["STOP", "UNSUBSCRIBE", "DO NOT CONTACT", "OPT OUT", "NO"];
+          const isOptOut = optOutKeywords.some((kw) => upperText === kw || upperText.startsWith(kw + " ") || upperText.startsWith(kw + "."));
+
+          if (isOptOut) {
+            safeLogger.warn("WhatsApp opt-out detected from authenticated Evolution Go webhook");
+            db.updateWhatsAppStatusByPhone(senderPhone, "OPTED_OUT");
+          } else {
+            safeLogger.info("WhatsApp reply received from authenticated Evolution Go webhook");
+            db.updateWhatsAppStatusByPhone(senderPhone, "REPLIED");
+          }
+        }
+
+        sendJson(res, 200, { success: true, received: true });
+      } catch (err) {
+        safeLogger.error("Error processing Evolution Go webhook:", err.message);
+        sendJson(res, 500, { success: false, error: "Webhook processing failed" });
+      }
+      return;
+    }
+
+    const isCronWorker = pathname === "/api/email/batch/worker" && (method === "GET" || method === "POST");
     if (isCronWorker) {
       if (!saasAuthRoutes.authorizeCronRequest(req)
         && !await saasAuthRoutes.authenticateLegacyRequest(req, res, sendJson)) return;
@@ -813,6 +864,30 @@ module.exports = async function handler(req, res) {
       return;
     }
 
+    if (pathname === "/api/whatsapp/qr" && method === "GET") {
+      try {
+        const evolutionGoClient = require("./services/evolutionGoClient");
+        const qrRes = await evolutionGoClient.getQrCode(null, { createIfMissing: false });
+        if (qrRes.ok) {
+          sendJson(res, 200, {
+            success: true,
+            connected: qrRes.connected || false,
+            instanceName: qrRes.instanceName,
+            qrcode: qrRes.qrcode,
+            pairingCode: qrRes.pairingCode,
+            message: qrRes.message,
+            profile: qrRes.profile || null,
+            version: qrRes.version || null
+          });
+        } else {
+          sendEvolutionError(res, qrRes);
+        }
+      } catch (e) {
+        sendError(res, 500, "WhatsApp QR refresh failed", e.message);
+      }
+      return;
+    }
+
     if (pathname === "/api/whatsapp/connect" && method === "POST") {
       try {
         const evolutionGoClient = require("./services/evolutionGoClient");
@@ -932,6 +1007,10 @@ module.exports = async function handler(req, res) {
         const whatsappWorkflow = require("./workflows/whatsappWorkflow");
         const body = await parseBody(req);
         if (!body.leadIds || !Array.isArray(body.leadIds)) { sendError(res, 400, "leadIds array is required"); return; }
+        if (body.leadIds.length > 1) {
+          sendError(res, 400, "Send one WhatsApp recipient per request; the dashboard handles paced batches.");
+          return;
+        }
         const results = await whatsappWorkflow.sendBatch(body.leadIds, null, {
           templateId: body.templateId
         });
@@ -1029,40 +1108,19 @@ module.exports = async function handler(req, res) {
           };
         }));
 
-        // Pre-validate SMTP before accepting the batch.
-        if (!dryRun) {
-          const smtpTest = await testSmtpConnectionDirect({});
-          if (!smtpTest.success) {
-            sendError(res, 400, `SMTP is not configured or credentials are invalid: ${smtpTest.error}`);
-            return;
-          }
-        }
-
         const batchId = emailSender.createBatch(batchItems, { dryRun });
-
-        // Process as much as possible within the Vercel function budget.
-        // Progress is checkpointed after every email.
-        try {
-          await emailSender.processBatchChunk(batchId, { verify: true });
-        } catch (err) {
-          safeLogger.error(`Batch ${batchId} first chunk failed:`, err);
-          try { db.failEmailBatch(batchId, err.message); } catch (_) { /* ignore */ }
-          sendError(res, 500, `Batch failed: ${err.message}`);
-          return;
-        }
-
-        const finalBatch = db.getEmailBatch(batchId);
+        if (!process.env.VERCEL) emailSender.scheduleNextChunk(batchId, 100);
         sendJson(res, 200, {
           success: true,
-          message: dryRun ? "Dry-run batch completed" : "Live batch outreach started",
+          message: dryRun ? "Dry-run batch queued" : "Live batch outreach queued",
           templateId,
           batchId,
-          status: finalBatch ? finalBatch.status : "PROCESSING",
+          status: "PROCESSING",
           results: {
             total: batchItems.length,
-            sent: finalBatch ? finalBatch.sent : 0,
-            failed: finalBatch ? finalBatch.failed : 0,
-            pending: finalBatch ? finalBatch.pending : batchItems.length,
+            sent: 0,
+            failed: 0,
+            pending: batchItems.length,
             dryRun
           }
         });
@@ -1073,7 +1131,7 @@ module.exports = async function handler(req, res) {
     }
 
     // GET /api/email/batch/:id — get batch status
-    if (pathname.match(/^\/api\/email\/batch\/([^/]+)$/) && method === "GET") {
+    if (pathname.match(/^\/api\/email\/batch\/(?!worker$)([^/]+)$/) && method === "GET") {
       if (!db) { sendError(res, 503, "Database unavailable"); return; }
       const batchId = pathname.match(/^\/api\/email\/batch\/([^/]+)$/)[1];
       const batch = db.getEmailBatch(batchId);
@@ -1118,7 +1176,7 @@ module.exports = async function handler(req, res) {
 
       try {
         const emailSender = require("./services/emailSender");
-        await emailSender.processBatchChunk(batchId, { verify: true });
+        await emailSender.processBatchChunk(batchId, { verify: true, chunkSize: 1, wallMs: 25000 });
       } catch (err) {
         safeLogger.error(`Resume failed for batch ${batchId}:`, err);
         try { db.failEmailBatch(batchId, err.message); } catch (_) { /* ignore */ }
@@ -1152,8 +1210,8 @@ module.exports = async function handler(req, res) {
       return;
     }
 
-    // POST /api/email/batch/worker — cron worker to keep batches running
-    if (pathname === "/api/email/batch/worker" && method === "POST") {
+    // Vercel Cron uses GET; POST remains available for manual worker calls.
+    if (pathname === "/api/email/batch/worker" && (method === "GET" || method === "POST")) {
       if (!db) { sendJson(res, 200, { success: true, message: "DB unavailable", resumed: 0 }); return; }
       const staleBatches = db.getRawDb().prepare(`
         SELECT id FROM email_batches
@@ -1173,7 +1231,7 @@ module.exports = async function handler(req, res) {
             WHERE batch_id = ? AND status = 'PROCESSING'
           `).run(batch.id);
           const emailSender = require("./services/emailSender");
-          await emailSender.processBatchChunk(batch.id, { verify: false });
+          await emailSender.processBatchChunk(batch.id, { verify: false, chunkSize: 1, wallMs: 25000 });
           resumed++;
         } catch (e) {
           safeLogger.error(`Worker resume failed for ${batch.id}:`, e);

@@ -59,7 +59,10 @@ const config = {
   shopifyDirectoryUrl: process.env.SHOPIFY_PARTNER_DIRECTORY_URL || "https://www.shopify.com/in/partners/directory/locations/india?minPrice=&maxPrice=&sort=AVERAGE_RATING",
   targetCountry: process.env.TARGET_COUNTRY || "India",
   targetLeads: parseInt(process.env.TARGET_LEADS || "100", 10),
-  minAppRelevanceScore: parseInt(process.env.MIN_APP_RELEVANCE_SCORE || "70", 10),
+  minAppRelevanceScore: (() => {
+    const parsed = Number(process.env.MIN_APP_RELEVANCE_SCORE);
+    return Number.isInteger(parsed) && parsed >= 0 && parsed <= 100 ? parsed : 70;
+  })(),
 
   // Employee Size Verification Settings (Optional via .env)
   // Set MIN_EMPLOYEE_COUNT=30 for 30+ employees, or set 0 / false / disabled to make it optional
@@ -97,7 +100,7 @@ const config = {
 
   // Evolution API WhatsApp Integration
   evolution: {
-    apiUrl: (process.env.EVOLUTION_API_URL || "https://evolution-api-latest-h0yy.onrender.com").replace(/\/+$/, ""),
+    apiUrl: String(process.env.EVOLUTION_API_URL || "").trim().replace(/\/+$/, ""),
     apiKey: process.env.EVOLUTION_API_KEY || "",
     instanceName: process.env.EVOLUTION_INSTANCE_NAME || "job-search",
     enabled: process.env.WHATSAPP_ENABLED !== "false" && process.env.WHATSAPP_ENABLED !== "0",

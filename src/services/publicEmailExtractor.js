@@ -122,7 +122,7 @@ function findPageEmails(snapshot) {
   const findings = [];
 
   for (const group of groups) {
-    for (const email of validator.extractEmails(group.text || "")) {
+    for (const email of validator.extractOutreachEmails(group.text || "")) {
       if (seen.has(email)) continue;
       seen.add(email);
       findings.push({ email, source: group.source });

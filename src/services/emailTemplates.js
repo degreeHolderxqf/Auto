@@ -3,7 +3,7 @@ const path = require("node:path");
 
 const TEMPLATE_FILE = path.resolve(__dirname, "../../templates/email-templates.json");
 const ACTIVE_TEMPLATE_FILE = path.resolve(__dirname, "../../templates/active-email-template.json");
-const PORTFOLIO_URL = "https://himansusoni-lilac.vercel.app/";
+const PORTFOLIO_URL = "https://himanshusoni-lilac.vercel.app/";
 const DEFAULT_ACTIVE_TEMPLATE_ID = "freelancingStores";
 
 const TEMPLATE_DEFINITIONS = Object.freeze({

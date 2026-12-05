@@ -177,6 +177,7 @@ async function researchCompany(company) {
     const primaryPhone = webResearch.primaryPhone || null;
 
     for (const rawContact of webResearch.contacts) {
+      if (!validator.isOutreachEligibleEmail(rawContact.email, rawContact.email_type)) continue;
       const mxValid = await validator.checkMxRecords(rawContact.email);
       db.upsertContact({
         company_id: company.id,
@@ -205,6 +206,7 @@ async function researchCompany(company) {
       const hiringFocus = company.source === "SHOPIFY_APP_STORE" ? "Shopify app developer" : "Shopify developer";
       const searchRes = await searchProvider.searchHiringContacts(company.name, domain, hiringFocus);
       for (const sc of searchRes.contacts) {
+        if (!validator.isOutreachEligibleEmail(sc.email, sc.email_type)) continue;
         const mxValid = await validator.checkMxRecords(sc.email);
         db.upsertContact({
           company_id: company.id,

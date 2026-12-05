@@ -282,7 +282,7 @@ class CompanyWebsiteProvider {
     let linkedInUrl = null;
 
     // 1. Process Homepage (Emails + Phone Numbers)
-    const homepageEmails = validator.extractEmails(homepageHtml);
+    const homepageEmails = validator.extractOutreachEmails(homepageHtml);
     homepageEmails.forEach((email) => {
       discoveredContacts.push({
         email,
@@ -378,11 +378,12 @@ class CompanyWebsiteProvider {
       if (pageRes.status === 200 && pageRes.html) {
         crawledPagesHtml.push(pageRes.html);
 
-        const pageEmails = validator.extractEmails(pageRes.html);
+        const pageEmails = validator.extractOutreachEmails(pageRes.html);
         pageEmails.forEach((email) => {
+          const emailType = validator.classifyEmailType(email);
           discoveredContacts.push({
             email,
-            email_type: isCareers ? "HR / Recruitment" : validator.classifyEmailType(email),
+            email_type: emailType === "Support / Sales" ? emailType : isCareers ? "HR / Recruitment" : emailType,
             source_url: subUrl,
             confidence: validator.calculateConfidence(email, subUrl, cleanDomain)
           });

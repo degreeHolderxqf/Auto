@@ -263,6 +263,16 @@ function runMigrations(db) {
     CREATE INDEX IF NOT EXISTS idx_whatsapp_logs_status ON whatsapp_logs(status);
   `);
 
+  // Account-wide live WhatsApp pacing. This keeps separate batches from
+  // bypassing the configured delay between sends.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS whatsapp_outreach_rate_limit (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      next_send_at INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO whatsapp_outreach_rate_limit (id, next_send_at) VALUES (1, 0);
+  `);
+
   // 9. Email Batches Table (resumable batch tracking)
   // Each user-initiated send creates a row here. Progress is checkpointed
   // after every email so a Vercel timeout can be resumed.

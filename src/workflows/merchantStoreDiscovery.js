@@ -135,7 +135,7 @@ function mergePublicContactLinks(...values) {
 async function runMerchantStoreDiscovery(options = {}) {
   const keywords = String(options.keywords || "").trim();
   const country = String(options.country || "India").trim();
-  const maxStores = Math.max(1, Math.min(Number.parseInt(options.target, 10) || 30, 100));
+  const maxStores = Math.max(1, Math.min(Number.parseInt(options.target, 10) || 30, 5000));
   const concurrency = Math.max(1, Math.min(Number.parseInt(options.concurrency, 10) || 3, 5));
   if (!keywords) {
     throw new Error("Enter a store niche or product keyword before starting merchant discovery.");

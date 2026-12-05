@@ -179,7 +179,7 @@ graph TD
 - Wraps the handler to be Vercel-compatible (`@vercel/node` builder)
 - Routes to `/tmp/data` on Vercel, normal paths locally
 - All same endpoints as local server
-- Vercel cron (`* * * * *`) triggers `/api/email/batch/worker` to resume stale batches
+- Vercel Cron sends `GET /api/email/batch/worker`; its interval follows `Testing/ccc/vercel.json` (currently daily)
 - Function `maxDuration`: 300 seconds
 
 ### Frontend Entry Points (App Router pages)
@@ -236,7 +236,7 @@ emailDelayMs = parseInt(process.env.EMAIL_DELAY_MS || "5000", 10)  // 5000ms = 5
 dryRun = process.env.DRY_RUN !== "false" && process.env.DRY_RUN !== "0"  // default: true
 
 // Evolution API
-evolution.apiUrl = process.env.EVOLUTION_API_URL || "https://evolution-api-latest-h0yy.onrender.com"
+evolution.apiUrl = process.env.EVOLUTION_API_URL || "" // Configure the production URL in Settings or the runtime environment.
 evolution.instanceName = process.env.EVOLUTION_INSTANCE_NAME || "job-search"
 evolution.delayMs = parseInt(process.env.WHATSAPP_DELAY_MS || "15000", 10)  // 15s between WhatsApp messages
 
@@ -597,9 +597,9 @@ const NAV_ITEMS = [
 
 - `BACKEND_URL` = `http://localhost:3000` (local) / `https://auto-rho-peach.vercel.app` (production)
 - `getApiBaseUrl()` uses `NEXT_PUBLIC_API_URL` env or `localStorage.CUSTOM_API_URL`
-- Default timeout: 45000ms, 1 retry
-- Fallback strategy: proxy → direct production on retry
-- Error message: "Request timed out while reaching the backend. The server may be busy or unreachable — try again, or resume the batch from the Outreach page."
+- Default timeout: 45000ms; only read-only requests retry automatically
+- Mutating requests are not replayed after an ambiguous timeout; check the operation or batch status before retrying
+- Email batch creation returns a persisted batch ID before chunk processing begins
 
 ---
 
@@ -618,9 +618,9 @@ All API calls go through `frontend/lib/api/client.ts`. Full endpoint specificati
 | POST | `/api/actions/discover` | Trigger discovery | `discoverWorkflow.runDiscovery()` |
 | POST | `/api/actions/research` | Research single company | `researchWorkflow.researchCompany()` |
 | POST | `/api/actions/leads` | Trigger lead engine | `leadWorkflow.runLeadGeneration()` |
-| POST | `/api/email/send` | Send batch email | `emailSender.createBatch()` + process |
-| GET | `/api/email/batch/status/:id` | Batch status | `getEmailBatch()` |
-| POST | `/api/email/batch/resume/:id` | Resume batch | `processBatchChunk()` |
+| POST | `/api/email/send` | Queue batch email | `emailSender.createBatch()` |
+| GET | `/api/email/batch/:id` | Batch status | `getEmailBatch()` |
+| POST | `/api/email/batch/:id/resume` | Process/resume one chunk | `processBatchChunk()` |
 | GET | `/api/email/batch/worker` | Vercel cron worker | Auto-resume stale batches |
 | GET | `/api/email/preview/:companyId` | Email preview | `generateEmail()` |
 | GET | `/api/email/history` | Email history | `getAllEmailLogs()` |
@@ -1000,12 +1000,13 @@ This is the most critical and complex module in the system.
 
 ### Resumable Batch Architecture
 
-The batch system was redesigned to solve the Vercel timeout problem (10-20 emails then timeout). Key design:
+The batch system avoids holding the start request open while emails are sent. Key design:
 
-1. **Batch Creation** (`createBatch`): Persists all items as `PENDING` in `email_batch_items`, batch row as `PROCESSING`
-2. **Chunk Processing** (`processBatchChunk`): Atomically claims up to `chunkSize` items, processes within `wallMs` budget
-3. **Self-Resume** (`scheduleNextChunk`): setTimeout-based continuation
-4. **Vercel Cron Worker**: `/api/email/batch/worker` runs every minute to resume stale batches
+1. **Batch Creation** (`createBatch`): Persists all items as `PENDING` in `email_batch_items` and returns the batch ID immediately
+2. **Chunk Processing** (`processBatchChunk`): Resume requests atomically claim one item and return before the proxy timeout
+3. **Frontend Resume**: `BatchSenderModal` polls status and requests the next chunk; stalled processing is retried after the stale threshold
+4. **Local Self-Resume** (`scheduleNextChunk`): setTimeout-based continuation outside Vercel
+5. **Vercel Cron Worker**: `GET /api/email/batch/worker` can recover stale batches on the configured schedule; the browser also advances batches while the sender modal is open
 
 ### Chunk Processing Details
 
@@ -1028,10 +1029,11 @@ async processBatchChunk(batchId, options) {
 
 ### Wall-Clock Budget
 
-- `DEFAULT_CHUNK_WALL_MS = 50000` (50 seconds)
-- `chunkSize` default: 10 (from `EMAIL_BATCH_CHUNK_SIZE` env)
+- `DEFAULT_CHUNK_WALL_MS = 50000` (50 seconds, used by non-API callers)
+- API resume and worker routes explicitly use `chunkSize: 1` and a 25000ms wall-clock budget
+- `chunkSize` default: 10 (from `EMAIL_BATCH_CHUNK_SIZE` env, for non-API callers)
 - `emailDelayMs` default: 5000ms (5 seconds between emails)
-- Theoretical max: 10 emails × 5s delay = 50s ≈ fits within 50s wall budget
+- API chunks send one item per request, avoiding a long-running batch-start request
 
 ### Per-Batch Concurrency Guard
 
@@ -1084,8 +1086,10 @@ The `focusSentence` in the email body varies based on:
 | hr, career, careers, recruiter, talent, hiring, jobs | `HR / Recruitment` |
 | founder, ceo, cto, coo, vp, director, head, lead | `Hiring Management` |
 | info, hello, contact, team | `General` |
-| support, sales, billing, accounts, admin | `Support / Sales` (AVOID) |
+| support, customer service, helpdesk, sales, billing, accounts, admin | `Support / Sales` (AVOID) |
 | Default | `Personal / Professional` |
+
+Support and sales addresses are excluded during email research, from existing outreach contact selection, and from merchant lead imports/queues. If a site only publishes a support address, research continues to hiring-focused search sources; the support address cannot make the company outreach-ready.
 
 ### Email Confidence Calculation
 
@@ -1469,7 +1473,7 @@ const dataDir = isVercelRuntime
 | `SMTP_USER` | `himanshusoni7899@gmail.com` | Gmail address |
 | `SMTP_PASSWORD` | `""` | Gmail app password |
 | `EMAIL_FROM` | `Himanshu Soni <himanshusoni7899@gmail.com>` | Sender address |
-| `EVOLUTION_API_URL` | `https://evolution-api-latest-h0yy.onrender.com` | Evolution API base URL |
+| `EVOLUTION_API_URL` | empty | Evolution API base URL; configure it in Settings or the runtime environment |
 | `EVOLUTION_API_KEY` | `""` | Evolution API authentication key |
 | `EVOLUTION_INSTANCE_NAME` | `job-search` | WhatsApp instance name |
 | `WHATSAPP_ENABLED` | `true` | Enable/disable WhatsApp |
@@ -1483,7 +1487,7 @@ const dataDir = isVercelRuntime
 | `BATCH_SIZE` | `10` | Legacy batch size |
 | `BATCH_DELAY_MS` | `60000` | Legacy batch delay |
 | `TARGET_LEADS` | `100` | Target number of leads |
-| `MIN_APP_RELEVANCE_SCORE` | `70` | Minimum app relevance |
+| `MIN_APP_RELEVANCE_SCORE` | `70` | Minimum app relevance; set to `0` to disable the score filter |
 | `MIN_EMPLOYEE_COUNT` | `null` | Employee threshold (disabled by default) |
 | `SEARCH_PROVIDER` | `direct` | Search provider type |
 | `SEARCH_API_KEY` | `""` | Search API key |
